@@ -14,6 +14,8 @@ import {
   type TeraxOpenInput,
 } from "./osc-handlers";
 import { openPty, type PtySession } from "./pty-bridge";
+import { usePreferencesStore } from "@/modules/settings/preferences";
+
 
 export type { TeraxOpenInput };
 
@@ -403,7 +405,154 @@ export function useTerminalSession({
     onTeraxOpen,
   };
 
+  const terminalFontFamily = usePreferencesStore((s) => s.terminalFontFamily);
+  const terminalFontSize = usePreferencesStore((s) => s.terminalFontSize);
+
   useEffect(() => {
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+
+    // Deferred a tick so any same-commit mount → cleanup → mount sequence
+    // (HMR/dev-only effects) cancels the first spawn before it reaches Rust.
+    const startTimer = setTimeout(() => {
+      if (disposed || !container.current) return;
+      void start();
+    }, 0);
+
+    const start = async () => {
+      await document.fonts.ready;
+      if (disposed || !container.current) return;
+
+      const term = new Terminal({
+        fontFamily: terminalFontFamily,
+        fontSize: terminalFontSize,
+        fontFamily: detectMonoFontFamily(),
+        fontSize: FONT_SIZE,
+        lineHeight: 1.05,
+        theme: buildTerminalTheme(),
+        cursorBlink: true,
+        cursorStyle: "bar",
+        cursorInactiveStyle: "outline",
+        // 5k lines × 80 cols × ~16 B per cell ≈ 6 MB per tab. 10k doubled
+        // that for output almost no one scrolls back to. Keep this knob in
+        // mind if/when we add a "scrollback" preference.
+        scrollback: 5_000,
+        allowProposedApi: true,
+      });
+      termRef.current = term;
+
+      const fit = new FitAddon();
+      fitRef.current = fit;
+      term.loadAddon(fit);
+
+      const search = new SearchAddon();
+      term.loadAddon(search);
+      term.loadAddon(
+        new WebLinksAddon((_e, uri) => openUrl(uri).catch(console.error)),
+      );
+
+      term.open(container.current);
+      fit.fit();
+
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => webgl.dispose());
+        term.loadAddon(webgl);
+      } catch (e) {
+        console.warn("WebGL renderer unavailable:", e);
+      }
+
+      const prompt = registerPromptTracker(term);
+      cleanups.push(
+        registerCwdHandler(term, (cwd) => onCwdRef.current?.(cwd)),
+        registerTeraxOpenHandler(term, (input) => onTeraxOpenRef.current?.(input)),
+        prompt.dispose,
+      );
+      onSearchReadyRef.current?.(search);
+
+      // Per-session decoder so interleaved chunks across tabs don't splice
+      // a multi-byte UTF-8 codepoint between unrelated streams.
+      const urlDecoder = new TextDecoder("utf-8", { fatal: false });
+
+      const pty = await openPty(
+        term.cols,
+        term.rows,
+        {
+          onData: (bytes) => {
+            term.write(bytes);
+            // Sniff for dev-server URLs in raw output. Byte-level prefilter
+            // (':' '/' '/') skips decode+regex on the overwhelming majority
+            // of chunks (ordinary terminal output, log tails, test runs).
+            if (onDetectedRef.current && containsSchemeSeparator(bytes)) {
+              const text = urlDecoder.decode(bytes, { stream: true });
+              const matches = text.match(LOCAL_URL_RE);
+              if (matches && matches.length > 0) {
+                const url = stripTrailingPunct(matches[matches.length - 1]);
+                if (url && url !== detectedRef.current) {
+                  detectedRef.current = url;
+                  onDetectedRef.current(url);
+                }
+              }
+            }
+          },
+          onExit: (code) => {
+            term.write(`\r\n\x1b[2m[process exited: ${code}]\x1b[0m\r\n`);
+            term.options.disableStdin = true;
+            onExitRef.current?.(code);
+          },
+        },
+        initialCwd,
+      );
+      if (disposed) {
+        pty.close();
+        return;
+      }
+      ptyRef.current = pty;
+
+      term.onData((data) => pty.write(data));
+
+      // Two-stage debounce:
+      //  - FIT runs frequently (~one frame) so xterm visually keeps up with
+      //    the window during drag. Local, no IPC.
+      //  - PTY_RESIZE only fires on the trailing edge of the drag, because
+      //    SIGWINCH is what causes shells / fancy prompts (powerlevel10k,
+      //    starship) to redraw mid-resize, which the user perceives as
+      //    blinking. The shell only cares about the FINAL size.
+      const FIT_DEBOUNCE_MS = 8;
+      const PTY_RESIZE_DEBOUNCE_MS = 256;
+      let lastSentCols = term.cols;
+      let lastSentRows = term.rows;
+      let lastW = container.current.clientWidth;
+      let lastH = container.current.clientHeight;
+      let fitTimer: ReturnType<typeof setTimeout> | null = null;
+      let ptyTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const el = container.current;
+      const flushPtyResize = () => {
+        ptyTimer = null;
+        if (disposed) return;
+        if (term.cols === lastSentCols && term.rows === lastSentRows) return;
+        lastSentCols = term.cols;
+        lastSentRows = term.rows;
+        pty.resize(term.cols, term.rows);
+      };
+
+      const observer = new ResizeObserver(() => {
+        if (fitTimer) clearTimeout(fitTimer);
+        fitTimer = setTimeout(() => {
+          fitTimer = null;
+          if (disposed) return;
+          const w = el.clientWidth;
+          const h = el.clientHeight;
+          if (w === lastW && h === lastH) return;
+          lastW = w;
+          lastH = h;
+          fit.fit();
+          // Schedule (or re-schedule) a single trailing pty.resize. The
+          // shell sees one SIGWINCH after the drag settles, not 60+/s.
+          if (ptyTimer) clearTimeout(ptyTimer);
+          ptyTimer = setTimeout(flushPtyResize, PTY_RESIZE_DEBOUNCE_MS);
+        }, FIT_DEBOUNCE_MS);
     let cancelled = false;
     const s = ensureSession(leafId, initialCwd);
     s.ready.then(() => {
@@ -432,6 +581,17 @@ export function useTerminalSession({
     if (focused) s.term.focus();
   }, [leafId, visible, focused]);
 
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.fontFamily = terminalFontFamily;
+      termRef.current.options.fontSize = terminalFontSize;
+      fitRef.current?.fit();
+    }
+  }, [terminalFontFamily, terminalFontSize]);
+
+  const write = useCallback((data: string) => {
+    ptyRef.current?.write(data);
+  }, []);
   const write = useCallback(
     (data: string) => sessions.get(leafId)?.pty?.write(data),
     [leafId],

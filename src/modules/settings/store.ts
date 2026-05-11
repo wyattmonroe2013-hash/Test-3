@@ -49,6 +49,8 @@ export type Preferences = {
   autocompleteModelId: string;
   lmstudioBaseURL: string;
   vimMode: boolean;
+  terminalFontFamily: string;
+  terminalFontSize: number;
   shortcuts: Record<ShortcutId, KeyBinding[]>;
 };
 
@@ -64,6 +66,8 @@ const KEY_AUTOCOMPLETE_PROVIDER = "autocompleteProvider";
 const KEY_AUTOCOMPLETE_MODEL = "autocompleteModelId";
 const KEY_LMSTUDIO_BASE_URL = "lmstudioBaseURL";
 const KEY_VIM_MODE = "vimMode";
+const KEY_TERMINAL_FONT_FAMILY = "terminalFontFamily";
+const KEY_TERMINAL_FONT_SIZE = "terminalFontSize";
 const KEY_SHORTCUTS = "shortcuts";
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -78,6 +82,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   autocompleteModelId: DEFAULT_AUTOCOMPLETE_MODEL.cerebras,
   lmstudioBaseURL: LMSTUDIO_DEFAULT_BASE_URL,
   vimMode: false,
+  terminalFontFamily: '"JetBrains Mono", SFMono-Regular, Menlo, monospace',
+  terminalFontSize: 14,
   shortcuts: {} as Record<ShortcutId, KeyBinding[]>,
 };
 
@@ -126,6 +132,12 @@ export async function loadPreferences(): Promise<Preferences> {
     lmstudioBaseURL:
       get<string>(KEY_LMSTUDIO_BASE_URL) ?? DEFAULT_PREFERENCES.lmstudioBaseURL,
     vimMode: get<boolean>(KEY_VIM_MODE) ?? DEFAULT_PREFERENCES.vimMode,
+    terminalFontFamily:
+      get<string>(KEY_TERMINAL_FONT_FAMILY) ??
+      DEFAULT_PREFERENCES.terminalFontFamily,
+    terminalFontSize:
+      get<number>(KEY_TERMINAL_FONT_SIZE) ??
+      DEFAULT_PREFERENCES.terminalFontSize,
     shortcuts:
       get<Record<ShortcutId, KeyBinding[]>>(KEY_SHORTCUTS) ??
       DEFAULT_PREFERENCES.shortcuts,
@@ -190,6 +202,16 @@ export async function resetShortcuts(): Promise<void> {
   await store.save();
 }
 
+export async function setTerminalFontFamily(value: string): Promise<void> {
+  await store.set(KEY_TERMINAL_FONT_FAMILY, value);
+  await store.save();
+}
+
+export async function setTerminalFontSize(value: number): Promise<void> {
+  await store.set(KEY_TERMINAL_FONT_SIZE, value);
+  await store.save();
+}
+
 export type PrefKey = keyof Preferences;
 
 /** Subscribe to changes from any window (settings → main). */
@@ -208,6 +230,8 @@ export async function onPreferencesChange(
     [KEY_AUTOCOMPLETE_MODEL]: "autocompleteModelId",
     [KEY_LMSTUDIO_BASE_URL]: "lmstudioBaseURL",
     [KEY_VIM_MODE]: "vimMode",
+    [KEY_TERMINAL_FONT_FAMILY]: "terminalFontFamily",
+    [KEY_TERMINAL_FONT_SIZE]: "terminalFontSize",
     [KEY_SHORTCUTS]: "shortcuts",
   };
   // Same-process writes still fire onChange immediately; cross-window writes
